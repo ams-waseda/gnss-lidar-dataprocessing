@@ -9,6 +9,7 @@ import pymap3d as pm
 import os
 import re
 import cv2
+import warnings
 from gtsam.symbol_shorthand import P
 from scipy.interpolate import interp1d
 from scipy.spatial.transform import Rotation, Slerp
@@ -20,6 +21,8 @@ from PIL import Image
 from datetime import datetime
 from scipy.ndimage import distance_transform_edt, map_coordinates
 from scipy.optimize import minimize
+from scipy.spatial import cKDTree
+
 
 
 # ---------------- Parameters ----------------
@@ -87,7 +90,7 @@ K_RGB = np.array([
 
 # ---------------- Camera Rotation Refinement ----------------
 
-ROTATION_MAX_DEG = 3.0
+ROTATION_MAX_DEG = 5.0
 
 ROTATION_MAX_RANGE = 10.0
 ROTATION_MIN_RANGE = 1.0
@@ -602,7 +605,6 @@ def apply_pixel_colors_to_vertices_vectorized(
     return Verticies
 
 
-
 def refine_lidar_camera_rotation(
     RGB_image,
     Verticies,
@@ -610,8 +612,8 @@ def refine_lidar_camera_rotation(
     pos,
     K_RGB,
     lidar_edge_mask=None,
-    max_rotation_deg=5.0,
-    max_iterations=150,
+    max_rotation_deg=15.0,
+    max_iterations=1500,
     sample_size=30000,
     max_range=10.0,
     min_range=1.0,
@@ -620,24 +622,43 @@ def refine_lidar_camera_rotation(
     grid_y=6,
     min_cell_points=10,
     min_valid_cells=4,
-    coverage_weight=8.0,
+    coverage_weight=0.0,
     regularization=0.05,
+    pyramid_scales=(0.25, 0.5, 1.0),
+    num_starts=9,
+    refine_top_k=3,
+    robust_scale=3.0,
+    random_seed=42,
 ):
     """
-    Refine LiDAR-to-camera rotation using robust,
-    spatially balanced RGB edge alignment.
+    Coarse-to-fine, multi-start LiDAR-to-RGB rotation refinement.
 
     rot_image maps camera coordinates to world coordinates.
     pos is camera position in world coordinates.
 
-    The objective:
-        1. Uses only initially visible LiDAR points.
-        2. Rejects points outside the configured range.
-        3. Uses a robust truncated edge distance.
-        4. Balances errors across image grid cells.
-        5. Penalizes loss of initially visible points.
-        6. Regularizes rotation corrections.
+    Optimizes a camera-coordinate rotation correction.
+
+    Main features:
+        - Multi-start Powell optimization.
+        - Coarse-to-fine image pyramid.
+        - Smooth robust edge-distance loss.
+        - Fixed spatial balancing using initial image positions.
+        - No coverage maximization penalty.
+        - Penalizes initially visible points leaving the image.
+        - Constrains total rotation magnitude.
+
+    Notes:
+        coverage_weight, min_cell_points and min_valid_cells
+        are retained for compatibility with the previous
+        function signature, but are no longer used.
+
+        If lidar_edge_mask is None, all valid LiDAR points
+        are used. Supplying a geometric edge mask is preferable.
     """
+
+    # --------------------------------------------------
+    # 1. Input preparation
+    # --------------------------------------------------
 
     height, width = RGB_image.shape[:2]
 
@@ -646,14 +667,44 @@ def refine_lidar_camera_rotation(
         dtype=np.float64
     )
 
+    pos = np.asarray(pos, dtype=np.float64)
+
+    rot_image = np.asarray(
+        rot_image,
+        dtype=np.float64
+    )
+
+    K_RGB = np.asarray(
+        K_RGB,
+        dtype=np.float64
+    )
+
+    if max_rotation_deg <= 0:
+        raise ValueError("max_rotation_deg must be positive.")
+
+    if sample_size < 100:
+        raise ValueError("sample_size must be at least 100.")
+
+    if grid_x < 1 or grid_y < 1:
+        raise ValueError("Grid dimensions must be positive.")
+
+    if refine_top_k < 1:
+        raise ValueError("refine_top_k must be at least 1.")
+
+    if robust_scale <= 0 or max_edge_distance <= 0:
+        raise ValueError("Distance parameters must be positive.")
+
     # --------------------------------------------------
-    # 1. Extract image edges
+    # 2. Extract RGB edges
     # --------------------------------------------------
 
-    gray = cv2.cvtColor(
-        RGB_image,
-        cv2.COLOR_RGB2GRAY
-    )
+    if RGB_image.ndim == 2:
+        gray = RGB_image.copy()
+    else:
+        gray = cv2.cvtColor(
+            RGB_image,
+            cv2.COLOR_RGB2GRAY
+        )
 
     gray = cv2.GaussianBlur(
         gray,
@@ -667,12 +718,14 @@ def refine_lidar_camera_rotation(
         150
     )
 
-    distance_map = distance_transform_edt(
-        edges == 0
-    ).astype(np.float32)
+    if not np.any(edges):
+        raise ValueError(
+            "No RGB edges detected. Check image contrast "
+            "or adjust the Canny thresholds."
+        )
 
     # --------------------------------------------------
-    # 2. Select valid LiDAR points
+    # 3. Select valid LiDAR points
     # --------------------------------------------------
 
     valid = np.all(
@@ -694,15 +747,19 @@ def refine_lidar_camera_rotation(
 
         valid &= lidar_edge_mask
 
+    else:
+        warnings.warn(
+            "No lidar_edge_mask supplied. All valid LiDAR "
+            "points will be used as edge candidates."
+        )
+
     points = points[valid]
 
     if len(points) < 100:
-        raise ValueError(
-            "Too few valid LiDAR points."
-        )
+        raise ValueError("Too few valid LiDAR points.")
 
     # --------------------------------------------------
-    # 3. Transform to initial camera coordinates
+    # 4. Transform to initial camera coordinates
     # --------------------------------------------------
 
     points_cam0 = (
@@ -730,7 +787,7 @@ def refine_lidar_camera_rotation(
         )
 
     # --------------------------------------------------
-    # 4. Project initial points
+    # 5. Project initial points
     # --------------------------------------------------
 
     fx = K_RGB[0, 0]
@@ -750,24 +807,23 @@ def refine_lidar_camera_rotation(
         & (v0 < height - 2)
     )
 
-    # Fixed initial field-of-view cohort.
-    # Points outside this region do not affect the objective.
-
     points_cam0 = points_cam0[initial_inside]
+
+    u0 = u0[initial_inside]
+    v0 = v0[initial_inside]
 
     if len(points_cam0) < 100:
         raise ValueError(
-            "Too few LiDAR points initially inside the RGB image. "
-            "Check the camera rotation, image orientation and intrinsics."
+            "Too few LiDAR points initially inside the RGB image."
         )
 
     # --------------------------------------------------
-    # 5. Deterministic subsampling
+    # 6. Deterministic subsampling
     # --------------------------------------------------
 
     if len(points_cam0) > sample_size:
 
-        rng = np.random.default_rng(42)
+        rng = np.random.default_rng(random_seed)
 
         indices = rng.choice(
             len(points_cam0),
@@ -777,180 +833,500 @@ def refine_lidar_camera_rotation(
 
         points_cam0 = points_cam0[indices]
 
+        u0 = u0[indices]
+        v0 = v0[indices]
+
     n_points = len(points_cam0)
 
     print(
-        f"Rotation refinement using {n_points:,} LiDAR points"
+        f"\nRotation refinement using {n_points:,} LiDAR points"
     )
 
     # --------------------------------------------------
-    # 6. Rotation objective
+    # 7. Fixed spatial balancing
+    # --------------------------------------------------
+
+    # Assign each point to a cell using its INITIAL
+    # projected position.
+
+    cell_x = np.clip(
+        (u0 / width * grid_x).astype(int),
+        0,
+        grid_x - 1
+    )
+
+    cell_y = np.clip(
+        (v0 / height * grid_y).astype(int),
+        0,
+        grid_y - 1
+    )
+
+    cell_indices = (
+        cell_y * grid_x + cell_x
+    )
+
+    cell_counts = np.bincount(
+        cell_indices,
+        minlength=grid_x * grid_y
+    )
+
+    # Each initially occupied cell contributes equally.
+    # These weights never change during optimization.
+
+    point_weights = (
+        1.0 / cell_counts[cell_indices]
+    )
+
+    point_weights /= np.sum(point_weights)
+
+    occupied_cells = np.count_nonzero(cell_counts)
+
+    # --------------------------------------------------
+    # 8. Build image pyramid distance maps
+    # --------------------------------------------------
+
+    pyramid = []
+
+    scales = sorted(
+        set(float(s) for s in pyramid_scales)
+    )
+
+    if not scales or any(s <= 0 or s > 1 for s in scales):
+        raise ValueError(
+            "pyramid_scales must contain values in (0, 1]."
+        )
+
+    if not np.isclose(scales[-1], 1.0):
+        scales.append(1.0)
+
+    for scale in scales:
+
+        scaled_width = max(
+            1,
+            int(round(width * scale))
+        )
+
+        scaled_height = max(
+            1,
+            int(round(height * scale))
+        )
+
+        if scale == 1.0:
+
+            scaled_edges = edges
+
+        else:
+
+            scaled_edges = cv2.resize(
+                edges,
+                (scaled_width, scaled_height),
+                interpolation=cv2.INTER_AREA
+            )
+
+            scaled_edges = (
+                scaled_edges > 0
+            ).astype(np.uint8) * 255
+
+        if not np.any(scaled_edges):
+            raise ValueError(
+                f"No RGB edges available at pyramid scale {scale}."
+            )
+
+        distance_map = distance_transform_edt(
+            scaled_edges == 0
+        ).astype(np.float32)
+
+        sx = scaled_width / width
+        sy = scaled_height / height
+
+        pyramid.append({
+            "scale": scale,
+            "distance_map": distance_map,
+            "fx": fx * sx,
+            "fy": fy * sy,
+            "cx": cx * sx,
+            "cy": cy * sy,
+            "width": scaled_width,
+            "height": scaled_height,
+            "distance_limit": max_edge_distance * min(sx, sy),
+            "robust_scale": robust_scale * min(sx, sy),
+        })
+
+    # --------------------------------------------------
+    # 9. Rotation parameterization
     # --------------------------------------------------
 
     limit = np.deg2rad(max_rotation_deg)
 
-    def objective(delta_rotvec):
+    # The optimizer operates in normalized coordinates.
+    #
+    # Every vector x is mapped into a rotation vector
+    # whose magnitude cannot exceed the requested limit.
 
-        R_delta = Rotation.from_rotvec(
-            delta_rotvec
+    def decode_rotation(x):
+
+        x = np.asarray(
+            x,
+            dtype=np.float64
+        )
+
+        magnitude = np.linalg.norm(x)
+
+        if magnitude > 1.0:
+            x = x / magnitude
+
+        return x * limit
+
+    # --------------------------------------------------
+    # 10. Objective function
+    # --------------------------------------------------
+
+    def make_objective(level):
+
+        distance_map = level["distance_map"]
+
+        fx_s = level["fx"]
+        fy_s = level["fy"]
+        cx_s = level["cx"]
+        cy_s = level["cy"]
+
+        w = level["width"]
+        h = level["height"]
+
+        distance_limit = level["distance_limit"]
+        robust = level["robust_scale"]
+
+        def objective(x):
+
+            delta_rotvec = decode_rotation(x)
+
+            R_delta = Rotation.from_rotvec(
+                delta_rotvec
+            ).as_matrix()
+
+            # Apply rotation correction in camera coordinates.
+
+            p = (
+                R_delta.T @ points_cam0.T
+            ).T
+
+            depth = p[:, 2]
+
+            front = (
+                np.isfinite(depth)
+                & (depth > 0.5)
+            )
+
+            # All points remain in the objective.
+            # Invalid and out-of-frame points receive
+            # the maximum distance penalty.
+
+            distances = np.full(
+                n_points,
+                distance_limit,
+                dtype=np.float64
+            )
+
+            if np.any(front):
+
+                indices = np.flatnonzero(front)
+
+                pf = p[front]
+                df = depth[front]
+
+                u = fx_s * pf[:, 0] / df + cx_s
+                v = fy_s * pf[:, 1] / df + cy_s
+
+                inside = (
+                    np.isfinite(u)
+                    & np.isfinite(v)
+                    & (u >= 0)
+                    & (u < w - 1)
+                    & (v >= 0)
+                    & (v < h - 1)
+                )
+
+                if np.any(inside):
+
+                    ui = u[inside]
+                    vi = v[inside]
+
+                    sampled_distances = map_coordinates(
+                        distance_map,
+                        [vi, ui],
+                        order=1,
+                        mode="nearest"
+                    )
+
+                    distances[indices[inside]] = sampled_distances
+
+            # --------------------------------------------------
+            # Smooth robust distance loss
+            # --------------------------------------------------
+
+            # Pseudo-Huber-style loss:
+            #
+            # sqrt(d^2 + c^2) - c
+            #
+            # Approximately quadratic near zero,
+            # approximately linear for large distances.
+
+            robust_distances = (
+                np.sqrt(
+                    distances**2 + robust**2
+                ) - robust
+            )
+
+            alignment_error = np.sum(
+                point_weights * robust_distances
+            )
+
+            # --------------------------------------------------
+            # Rotation regularization
+            # --------------------------------------------------
+
+            rotation_penalty = (
+                regularization
+                * np.sum(delta_rotvec**2)
+                / (limit**2 + 1e-12)
+            )
+
+            return (
+                alignment_error
+                + rotation_penalty
+            )
+
+        return objective
+
+    # --------------------------------------------------
+    # 11. Multi-start initialization
+    # --------------------------------------------------
+
+    rng = np.random.default_rng(random_seed)
+
+    initial_guesses = [
+        np.zeros(3)
+    ]
+
+    # Axis-aligned initial guesses.
+
+    for axis in range(3):
+
+        for sign in (-1, 1):
+
+            guess = np.zeros(3)
+
+            guess[axis] = (
+                sign * 0.5 * limit
+            )
+
+            initial_guesses.append(guess)
+
+    # Additional random initial guesses.
+
+    while len(initial_guesses) < num_starts:
+
+        direction = rng.normal(
+            size=3
+        )
+
+        direction /= (
+            np.linalg.norm(direction) + 1e-12
+        )
+
+        magnitude = rng.uniform(
+            0.2,
+            0.9
+        ) * limit
+
+        initial_guesses.append(
+            direction * magnitude
+        )
+
+    # Convert rotation vectors into normalized
+    # optimizer coordinates.
+
+    candidates = [
+        guess / limit
+        for guess in initial_guesses
+    ]
+
+    # --------------------------------------------------
+    # 12. Coarse-to-fine optimization
+    # --------------------------------------------------
+
+    final_results = []
+
+    for level_index, level in enumerate(pyramid):
+
+        print(
+            f"\nOptimizing at image scale: {level['scale']:.2f}"
+        )
+
+        objective = make_objective(level)
+
+        optimized_candidates = []
+
+        # At the first level, evaluate all starting guesses.
+        # At subsequent levels, refine the best candidates.
+
+        for start in candidates:
+
+            result = minimize(
+                objective,
+                x0=start,
+                method="Powell",
+                bounds=[
+                    (-1.0, 1.0),
+                    (-1.0, 1.0),
+                    (-1.0, 1.0),
+                ],
+                options={
+                    "maxiter": max_iterations,
+                    "xtol": 1e-4,
+                    "ftol": 1e-5,
+                }
+            )
+
+            optimized_candidates.append(result)
+
+        # Keep only the best solutions for the next scale.
+
+        optimized_candidates.sort(
+            key=lambda r: r.fun
+        )
+
+        optimized_candidates = optimized_candidates[
+            :refine_top_k
+        ]
+
+        candidates = [
+            r.x.copy()
+            for r in optimized_candidates
+        ]
+
+        best = optimized_candidates[0]
+
+        print(
+            "Best objective:",
+            round(best.fun, 5)
+        )
+
+        print(
+            "Best correction (degrees):",
+            np.round(
+                np.rad2deg(
+                    decode_rotation(best.x)
+                ),
+                4
+            )
+        )
+
+        final_results = optimized_candidates
+
+    # --------------------------------------------------
+    # 13. Final result
+    # --------------------------------------------------
+
+    result = final_results[0]
+
+    delta_rotvec = decode_rotation(
+        result.x
+    )
+
+    R_delta = Rotation.from_rotvec(
+        delta_rotvec
+    ).as_matrix()
+
+    R_refined = (
+        rot_image @ R_delta
+    )
+
+    # --------------------------------------------------
+    # 14. Diagnostics
+    # --------------------------------------------------
+
+    full_objective = make_objective(
+        pyramid[-1]
+    )
+
+    initial_objective = full_objective(
+        np.zeros(3)
+    )
+
+    final_objective = full_objective(
+        result.x
+    )
+
+    def calculate_metrics(delta):
+
+        R = Rotation.from_rotvec(
+            delta
         ).as_matrix()
 
-        # Apply rotation correction in camera coordinates.
-        points_cam = (
-            R_delta.T @ points_cam0.T
+        p = (
+            R.T @ points_cam0.T
         ).T
 
-        depth = points_cam[:, 2]
+        depth = p[:, 2]
 
         front = (
             np.isfinite(depth)
             & (depth > 0.5)
         )
 
-        if np.count_nonzero(front) < 100:
-            return 1e6
+        u = np.zeros(n_points)
+        v = np.zeros(n_points)
 
-        p = points_cam[front]
-        d = depth[front]
+        u[front] = (
+            fx * p[front, 0] / depth[front] + cx
+        )
 
-        u = fx * p[:, 0] / d + cx
-        v = fy * p[:, 1] / d + cy
+        v[front] = (
+            fy * p[front, 1] / depth[front] + cy
+        )
 
         inside = (
-            (u >= 1)
-            & (u < width - 2)
-            & (v >= 1)
-            & (v < height - 2)
+            front
+            & (u >= 0)
+            & (u < width - 1)
+            & (v >= 0)
+            & (v < height - 1)
         )
 
-        # Penalize loss of points that were initially
-        # inside the image.
-
-        coverage = np.count_nonzero(inside) / n_points
-
-        if np.count_nonzero(inside) < 100:
-            return 1e6
-
-        u = u[inside]
-        v = v[inside]
-
-        # --------------------------------------------------
-        # Bilinear interpolation of distance transform
-        # --------------------------------------------------
-
-        distances = map_coordinates(
-            distance_map,
-            [v, u],
-            order=1,
-            mode="nearest"
+        distances = np.full(
+            n_points,
+            max_edge_distance,
+            dtype=np.float64
         )
 
-        # Robust truncated distance.
-        distances = np.minimum(
-            distances,
-            max_edge_distance
-        )
+        if np.any(inside):
 
-        # --------------------------------------------------
-        # Spatial balancing
-        # --------------------------------------------------
-
-        cell_x = np.clip(
-            (u / width * grid_x).astype(int),
-            0,
-            grid_x - 1
-        )
-
-        cell_y = np.clip(
-            (v / height * grid_y).astype(int),
-            0,
-            grid_y - 1
-        )
-
-        cell_indices = (
-            cell_y * grid_x + cell_x
-        )
-
-        cell_errors = []
-
-        for cell in np.unique(cell_indices):
-
-            mask = cell_indices == cell
-
-            if np.count_nonzero(mask) < min_cell_points:
-                continue
-
-            cell_error = np.mean(
-                distances[mask]
+            distances[inside] = map_coordinates(
+                pyramid[-1]["distance_map"],
+                [v[inside], u[inside]],
+                order=1,
+                mode="nearest"
             )
 
-            cell_errors.append(cell_error)
-
-        if len(cell_errors) < min_valid_cells:
-            return 1e6
-
-        # Every sufficiently populated image cell
-        # receives equal weight.
-
-        alignment_error = np.mean(
-            cell_errors
+        weighted_error = np.sum(
+            point_weights * distances
         )
 
-        # --------------------------------------------------
-        # Coverage penalty
-        # --------------------------------------------------
+        return {
+            "mean_edge_distance": weighted_error,
+            "coverage": np.mean(inside),
+            "visible_points": np.count_nonzero(inside),
+            "occupied_cells": occupied_cells,
+        }
 
-        coverage_penalty = (
-            coverage_weight * (1.0 - coverage)
-        )
-
-        # --------------------------------------------------
-        # Rotation regularization
-        # --------------------------------------------------
-
-        rotation_penalty = (
-            regularization
-            * np.sum(delta_rotvec**2)
-            / (limit**2 + 1e-12)
-        )
-
-        return (
-            alignment_error
-            + coverage_penalty
-            + rotation_penalty
-        )
-
-    # --------------------------------------------------
-    # 7. Optimize
-    # --------------------------------------------------
-
-    result = minimize(
-        objective,
-        x0=np.zeros(3),
-        method="Powell",
-        bounds=[
-            (-limit, limit),
-            (-limit, limit),
-            (-limit, limit),
-        ],
-        options={
-            "maxiter": max_iterations,
-            "xtol": 1e-5,
-            "ftol": 1e-5,
-        },
+    initial_metrics = calculate_metrics(
+        np.zeros(3)
     )
 
-    delta_rotvec = result.x
-
-    R_delta = Rotation.from_rotvec(
+    final_metrics = calculate_metrics(
         delta_rotvec
-    ).as_matrix()
-
-    R_refined = rot_image @ R_delta
-
-    # --------------------------------------------------
-    # 8. Diagnostics
-    # --------------------------------------------------
+    )
 
     print("\n--- Rotation Refinement ---")
 
@@ -958,24 +1334,77 @@ def refine_lidar_camera_rotation(
     print("Message:", result.message)
 
     print(
-        "Initial objective:",
-        objective(np.zeros(3))
+        "Initial robust objective:",
+        round(initial_objective, 5)
     )
 
     print(
-        "Final objective:",
-        result.fun
+        "Final robust objective:",
+        round(final_objective, 5)
+    )
+
+    print(
+        "Initial weighted edge distance:",
+        round(
+            initial_metrics["mean_edge_distance"],
+            4
+        ),
+        "pixels"
+    )
+
+    print(
+        "Final weighted edge distance:",
+        round(
+            final_metrics["mean_edge_distance"],
+            4
+        ),
+        "pixels"
+    )
+
+    print(
+        "Initial point coverage:",
+        round(
+            initial_metrics["coverage"] * 100,
+            2
+        ),
+        "%"
+    )
+
+    print(
+        "Final point coverage:",
+        round(
+            final_metrics["coverage"] * 100,
+            2
+        ),
+        "%"
+    )
+
+    print(
+        "Visible points:",
+        final_metrics["visible_points"],
+        "/",
+        n_points
+    )
+
+    print(
+        "Initially occupied image cells:",
+        occupied_cells
     )
 
     print(
         "Rotation correction (degrees):",
-        np.round(np.rad2deg(delta_rotvec), 4)
+        np.round(
+            np.rad2deg(delta_rotvec),
+            4
+        )
     )
 
     print(
         "Total correction magnitude (degrees):",
         round(
-            np.rad2deg(np.linalg.norm(delta_rotvec)),
+            np.rad2deg(
+                np.linalg.norm(delta_rotvec)
+            ),
             4
         )
     )
@@ -983,8 +1412,356 @@ def refine_lidar_camera_rotation(
     print("Iterations:", result.nit)
     print("Function evaluations:", result.nfev)
 
+    # Attach useful diagnostic measurements to the result.
+
+    result.initial_objective = initial_objective
+    result.final_objective = final_objective
+    result.initial_metrics = initial_metrics
+    result.final_metrics = final_metrics
+
     return R_refined, delta_rotvec, result
 
+
+def extract_lidar_edge_mask(
+    Verticies,
+    k_neighbors=20,
+    edge_percentile=90,
+    min_edge_score=0.05,
+    normal_weight=0.65,
+    curvature_weight=0.35,
+    batch_size=10000,
+):
+    """
+    Extract geometric edge candidates from an unorganized
+    LiDAR point cloud using local PCA and normal variation.
+
+    Parameters
+    ----------
+    Verticies : ndarray
+        Point cloud vertices, with XYZ in the first 3 columns.
+
+    k_neighbors : int
+        Number of nearest neighbors used for local PCA.
+
+    edge_percentile : float
+        Percentile used to select stronger geometric edges.
+        For example, 90 selects approximately the strongest
+        10 percent of valid edge scores.
+
+    min_edge_score : float
+        Minimum absolute edge score.
+
+    normal_weight : float
+        Weight assigned to local normal variation.
+
+    curvature_weight : float
+        Weight assigned to local surface variation.
+
+    batch_size : int
+        Number of points processed simultaneously.
+
+    Returns
+    -------
+    edge_mask : ndarray(bool)
+        Boolean mask matching the original Verticies array.
+
+    edge_scores : ndarray(float)
+        Geometric edge score for each original point.
+        Invalid points receive a score of zero.
+
+    normals : ndarray(float)
+        Estimated local surface normals.
+        Invalid points receive NaN.
+    """
+
+    # --------------------------------------------------
+    # 1. Prepare points
+    # --------------------------------------------------
+
+    points = np.asarray(
+        Verticies[:, :3],
+        dtype=np.float64
+    )
+
+    n_original = len(points)
+
+    finite_mask = np.all(
+        np.isfinite(points),
+        axis=1
+    )
+
+    valid_indices = np.flatnonzero(
+        finite_mask
+    )
+
+    valid_points = points[finite_mask]
+
+    n = len(valid_points)
+
+    if n < max(100, k_neighbors + 1):
+        raise ValueError(
+            "Too few valid points for geometric edge extraction."
+        )
+
+    if k_neighbors < 6:
+        raise ValueError(
+            "k_neighbors should be at least 6."
+        )
+
+    if not 0 < edge_percentile < 100:
+        raise ValueError(
+            "edge_percentile must be between 0 and 100."
+        )
+
+    if normal_weight < 0 or curvature_weight < 0:
+        raise ValueError(
+            "Feature weights must be non-negative."
+        )
+
+    weight_sum = normal_weight + curvature_weight
+
+    if weight_sum <= 0:
+        raise ValueError(
+            "At least one feature weight must be positive."
+        )
+
+    normal_weight /= weight_sum
+    curvature_weight /= weight_sum
+
+    k = min(k_neighbors, n - 1)
+
+    print(
+        f"Extracting geometric edges from {n:,} points..."
+    )
+
+    # --------------------------------------------------
+    # 2. Build KD-tree
+    # --------------------------------------------------
+
+    tree = cKDTree(valid_points)
+
+    # Find nearest neighbors.
+    #
+    # The first neighbor is normally the point itself,
+    # so we discard it.
+
+    _, neighbor_indices = tree.query(
+        valid_points,
+        k=k + 1,
+        workers=-1
+    )
+
+    neighbor_indices = neighbor_indices[:, 1:]
+
+    # --------------------------------------------------
+    # 3. Estimate local normals using PCA
+    # --------------------------------------------------
+
+    normals_valid = np.zeros(
+        (n, 3),
+        dtype=np.float64
+    )
+
+    curvature = np.zeros(
+        n,
+        dtype=np.float64
+    )
+
+    for start in range(0, n, batch_size):
+
+        end = min(
+            start + batch_size,
+            n
+        )
+
+        indices = neighbor_indices[start:end]
+
+        neighbors = valid_points[indices]
+
+        # Center local neighborhoods.
+
+        centered = (
+            neighbors
+            - np.mean(neighbors, axis=1, keepdims=True)
+        )
+
+        # Covariance matrices.
+
+        covariance = np.einsum(
+            "bki,bkj->bij",
+            centered,
+            centered
+        ) / k
+
+        # Eigenvalues are sorted ascending.
+        # Eigenvector corresponding to smallest eigenvalue
+        # represents the estimated surface normal.
+
+        eigenvalues, eigenvectors = np.linalg.eigh(
+            covariance
+        )
+
+        eigenvalues = np.maximum(
+            eigenvalues,
+            0.0
+        )
+
+        normals_valid[start:end] = (
+            eigenvectors[:, :, 0]
+        )
+
+        total_variation = np.sum(
+            eigenvalues,
+            axis=1
+        )
+
+        curvature[start:end] = (
+            eigenvalues[:, 0]
+            / (total_variation + 1e-12)
+        )
+
+    # --------------------------------------------------
+    # 4. Calculate normal variation
+    # --------------------------------------------------
+
+    normal_variation = np.zeros(
+        n,
+        dtype=np.float64
+    )
+
+    for start in range(0, n, batch_size):
+
+        end = min(
+            start + batch_size,
+            n
+        )
+
+        indices = neighbor_indices[start:end]
+
+        center_normals = normals_valid[start:end]
+
+        neighbor_normals = normals_valid[indices]
+
+        # Dot products between center normals
+        # and neighboring normals.
+
+        dot_products = np.sum(
+            center_normals[:, None, :]
+            * neighbor_normals,
+            axis=2
+        )
+
+        # Ignore normal direction ambiguity.
+
+        dot_products = np.clip(
+            np.abs(dot_products),
+            0.0,
+            1.0
+        )
+
+        normal_variation[start:end] = np.mean(
+            1.0 - dot_products,
+            axis=1
+        )
+
+    # --------------------------------------------------
+    # 5. Combine geometric features
+    # --------------------------------------------------
+
+    edge_scores_valid = (
+        normal_weight * normal_variation
+        + curvature_weight * curvature
+    )
+
+    # --------------------------------------------------
+    # 6. Determine edge threshold
+    # --------------------------------------------------
+
+    threshold = max(
+        min_edge_score,
+        np.percentile(
+            edge_scores_valid,
+            edge_percentile
+        )
+    )
+
+    edge_mask_valid = (
+        edge_scores_valid >= threshold
+    )
+
+    # --------------------------------------------------
+    # 7. Restore original point indexing
+    # --------------------------------------------------
+
+    edge_mask = np.zeros(
+        n_original,
+        dtype=bool
+    )
+
+    edge_scores = np.zeros(
+        n_original,
+        dtype=np.float64
+    )
+
+    normals = np.full(
+        (n_original, 3),
+        np.nan,
+        dtype=np.float64
+    )
+
+    edge_mask[valid_indices] = edge_mask_valid
+
+    edge_scores[valid_indices] = edge_scores_valid
+
+    normals[valid_indices] = normals_valid
+
+    # --------------------------------------------------
+    # 8. Diagnostics
+    # --------------------------------------------------
+
+    print("\n--- LiDAR Edge Extraction ---")
+
+    print(
+        "Valid points:",
+        n
+    )
+
+    print(
+        "Selected edge points:",
+        np.count_nonzero(edge_mask)
+    )
+
+    print(
+        "Edge percentage:",
+        round(
+            100 * np.mean(edge_mask[finite_mask]),
+            2
+        ),
+        "%"
+    )
+
+    print(
+        "Edge score threshold:",
+        round(threshold, 6)
+    )
+
+    print(
+        "Mean normal variation:",
+        round(
+            np.mean(normal_variation),
+            6
+        )
+    )
+
+    print(
+        "Mean surface variation:",
+        round(
+            np.mean(curvature),
+            6
+        )
+    )
+
+    return edge_mask, edge_scores, normals
 
 
 def filename_to_unix(filename):
@@ -1245,6 +2022,21 @@ def main(args):
         np.zeros(n)
     ], axis=-1)
 
+    lidar_edge_mask, lidar_edge_scores, lidar_normals = (
+        extract_lidar_edge_mask(
+            vertex_stack,
+
+            k_neighbors=20,
+
+            edge_percentile=90,
+
+            min_edge_score=0.05,
+
+            normal_weight=0.65,
+            curvature_weight=0.35,
+        )
+    )
+
 
     #times = tunix
     #pos = pos_interp
@@ -1329,7 +2121,7 @@ def main(args):
                 rot_image=rot_image,
                 pos=pageposition,
                 K_RGB=K_RGB,
-                lidar_edge_mask=None,
+                lidar_edge_mask=lidar_edge_mask,
                 max_rotation_deg=ROTATION_MAX_DEG,
                 max_iterations=150,
                 sample_size=ROTATION_SAMPLE_SIZE,
