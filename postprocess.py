@@ -87,9 +87,9 @@ K_RGB = np.array([
 
 # ---------------- Camera Rotation Refinement ----------------
 
-ROTATION_MAX_DEG = 20.0
+ROTATION_MAX_DEG = 3.0
 
-ROTATION_MAX_RANGE = 20.0
+ROTATION_MAX_RANGE = 10.0
 ROTATION_MIN_RANGE = 1.0
 
 ROTATION_SAMPLE_SIZE = 30000
@@ -613,7 +613,7 @@ def refine_lidar_camera_rotation(
     max_rotation_deg=5.0,
     max_iterations=150,
     sample_size=30000,
-    max_range=40.0,
+    max_range=10.0,
     min_range=1.0,
     max_edge_distance=12.0,
     grid_x=8,
@@ -1083,7 +1083,7 @@ def visualize_lidar_projection(
     pos,
     K_RGB,
     max_range=40.0,
-    sample_size=30000,
+    sample_size=300000,
 ):
     """
     Overlay projected LiDAR points onto an RGB image.
@@ -1136,6 +1136,11 @@ def visualize_lidar_projection(
         + K_RGB[1, 2]
     )
 
+    # Round coordinates first
+    u = np.rint(u).astype(int)
+    v = np.rint(v).astype(int)
+
+    # Check image boundaries after rounding
     inside = (
         (u >= 0)
         & (u < width)
@@ -1143,8 +1148,8 @@ def visualize_lidar_projection(
         & (v < height)
     )
 
-    u = np.rint(u[inside]).astype(int)
-    v = np.rint(v[inside]).astype(int)
+    u = u[inside]
+    v = v[inside]
 
     # Create overlay
     overlay = RGB_image.copy()
@@ -1160,7 +1165,25 @@ def visualize_lidar_projection(
     # OpenCV uses BGR, convert colors to RGB
     colors = colors[:, 0, ::-1]
 
-    overlay[v, u] = colors
+    point_radius = 5
+
+    kernel = cv2.getStructuringElement(
+        cv2.MORPH_ELLIPSE,
+        (2 * point_radius + 1, 2 * point_radius + 1)
+    )
+
+    # Create separate color channels
+    for c in range(3):
+        channel = np.zeros((height, width), dtype=np.uint8)
+
+        channel[v, u] = colors[:, c]
+
+        channel = cv2.dilate(channel, kernel)
+
+        overlay[:, :, c] = np.maximum(
+            overlay[:, :, c],
+            channel
+        )
 
     return overlay
 
@@ -1338,15 +1361,14 @@ def main(args):
 
 
         vertex_stack = apply_pixel_colors_to_vertices_vectorized(
-            RGB_image,
+            pixels,
             R_refined, pageposition,
-            K_RGB,
+            K,
             vertex_stack, 0.05
         )
 
 
         # DEBUG: Display images
-        # It doesn't work so I just made it false, I'll fix it and add an arg later.
         # Display images side by side
         if False:
             # Visualize initial projection
