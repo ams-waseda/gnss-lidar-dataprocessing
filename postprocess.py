@@ -2044,7 +2044,7 @@ def main(args):
 
     image_files = sorted([
         filename for filename in os.listdir(args.img)
-        if filename.lower().endswith("_ir_normalized.tiff")
+        if filename.lower().endswith("_ir.tiff")
     ])
 
     for filename in image_files[::args.skip]:
@@ -2113,33 +2113,36 @@ def main(args):
 
         RGB_image=np.rot90(RGB_image, k=2)
         pixels=np.rot90(pixels, k=2)
+        try:
+            R_refined, delta_rotvec, result = (
+                refine_lidar_camera_rotation(
+                    RGB_image=RGB_image,
+                    Verticies=vertex_stack,
+                    rot_image=rot_image,
+                    pos=pageposition,
+                    K_RGB=K_RGB,
+                    lidar_edge_mask=lidar_edge_mask,
+                    max_rotation_deg=ROTATION_MAX_DEG,
+                    max_iterations=150,
+                    sample_size=ROTATION_SAMPLE_SIZE,
+                    max_range=ROTATION_MAX_RANGE,
+                    min_range=ROTATION_MIN_RANGE,
 
-        R_refined, delta_rotvec, result = (
-            refine_lidar_camera_rotation(
-                RGB_image=RGB_image,
-                Verticies=vertex_stack,
-                rot_image=rot_image,
-                pos=pageposition,
-                K_RGB=K_RGB,
-                lidar_edge_mask=lidar_edge_mask,
-                max_rotation_deg=ROTATION_MAX_DEG,
-                max_iterations=150,
-                sample_size=ROTATION_SAMPLE_SIZE,
-                max_range=ROTATION_MAX_RANGE,
-                min_range=ROTATION_MIN_RANGE,
+                    max_edge_distance=ROTATION_MAX_EDGE_DISTANCE,
 
-                max_edge_distance=ROTATION_MAX_EDGE_DISTANCE,
+                    grid_x=ROTATION_GRID_X,
+                    grid_y=ROTATION_GRID_Y,
 
-                grid_x=ROTATION_GRID_X,
-                grid_y=ROTATION_GRID_Y,
+                    min_cell_points=ROTATION_MIN_CELL_POINTS,
+                    min_valid_cells=ROTATION_MIN_VALID_CELLS,
 
-                min_cell_points=ROTATION_MIN_CELL_POINTS,
-                min_valid_cells=ROTATION_MIN_VALID_CELLS,
-
-                coverage_weight=ROTATION_COVERAGE_WEIGHT,
-                regularization=ROTATION_REGULARIZATION,
+                    coverage_weight=ROTATION_COVERAGE_WEIGHT,
+                    regularization=ROTATION_REGULARIZATION,
+                )
             )
-        )
+        except:
+            print("Angle correction failed!")
+            continue
 
         print(
             "Estimated rotation correction (degrees):",
