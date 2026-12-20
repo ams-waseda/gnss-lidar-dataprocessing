@@ -2654,7 +2654,7 @@ def colorize_pointcloud(args):
         except Exception as e:
 
             print(f"Angle correction failed: {e}")
-            continue
+            R_refined = rot_image
 
         print(
             "Estimated rotation correction (degrees):",
