@@ -1796,6 +1796,58 @@ def indexfromtime(times, timestamp):
 
 # ---------------- Output ----------------
 
+
+def save_gnss_enhanced_trajectory(
+    path: Path,
+    tlio,
+    x_est,
+    q_est,
+    enugpsi,
+    stati,
+    gnss_used,
+):
+    """
+    Save the optimized GNSS-enhanced trajectory as CSV.
+
+    gnss_used indicates whether a GNSS factor was actually
+    added to the corresponding pose in the factor graph.
+    """
+
+    rpy = Rotation.from_quat(q_est).as_euler(
+        "xyz",
+        degrees=True,
+    )
+
+    df = pd.DataFrame({
+        "timestamp_gpst": tlio,
+
+        "x": x_est[:, 0],
+        "y": x_est[:, 1],
+        "z": x_est[:, 2],
+
+        "qx": q_est[:, 0],
+        "qy": q_est[:, 1],
+        "qz": q_est[:, 2],
+        "qw": q_est[:, 3],
+
+        "roll_deg": rpy[:, 0],
+        "pitch_deg": rpy[:, 1],
+        "yaw_deg": rpy[:, 2],
+
+        "gnss_available": gnss_used,
+
+        "gnss_status": stati,
+
+        "gnss_e": enugpsi[:, 0],
+        "gnss_n": enugpsi[:, 1],
+        "gnss_u": enugpsi[:, 2],
+    })
+
+    df.to_csv(path, index=False)
+
+    print(f"Saved GNSS-enhanced trajectory: {path}")
+
+
 def write_ply(path: Path, xyz: np.ndarray, intensity: np.ndarray):
     """Binary little-endian PLY with `float x, y, z + uchar intensity`."""
     vertex = np.empty(
@@ -1965,155 +2017,541 @@ def visualize_lidar_projection(
     return overlay
 
 
-# ---------------- Orchestration ----------------
+# ---------------- Point Cloud Input / Output ----------------
 
-def main(args):
-    tlio, poslio, qlio = read_glim_trajectory(args.glim)
-    try:
-        tgps, enugps, stat_gps = read_gnss_solution(args.gnss, ORGLLH)
-        enugpsi, stati = interpolate_gnss(tgps, enugps, stat_gps, tlio)
-        poslio_trans, qlio_trans = apply_initial_yaw(
-            poslio, qlio, INITIAL_YAW_DEG, enugpsi[0]
+def read_ply(path: Path):
+    """
+    Load an existing PLY point cloud.
+
+    Returns:
+        xyz:       (N, 3) float32 world coordinates
+        intensity: (N,) uint8 intensity
+    """
+    ply = PlyData.read(str(path))
+    vertex = ply["vertex"].data
+
+    xyz = np.column_stack([
+        vertex["x"],
+        vertex["y"],
+        vertex["z"],
+    ]).astype(np.float32)
+
+    if "intensity" in vertex.dtype.names:
+        intensity = np.asarray(
+            vertex["intensity"], dtype=np.uint8
         )
-        tsunix = _gpst_to_unix(TS_GPST)
-        teunix = _gpst_to_unix(TE_GPST)
+    else:
+        intensity = np.zeros(len(xyz), dtype=np.uint8)
+
+    return xyz, intensity
+
+
+def save_trajectory(path: Path, tlio, x_est, q_est):
+    """
+    Save the optimized trajectory required for subsequent colorization.
+
+    This avoids having to rerun the factor graph when colorizing.
+    """
+    np.savez_compressed(
+        path,
+        time=tlio,
+        position=x_est,
+        quaternion=q_est,
+    )
+
+    print(f"Saved trajectory: {path}")
+
+
+def load_trajectory(path: Path):
+    """Load the previously saved optimized trajectory."""
+    if not path.exists():
+        raise FileNotFoundError(
+            f"Trajectory file not found: {path}\n"
+            "The colorization process requires the optimized "
+            "trajectory generated alongside the point cloud."
+        )
+
+    data = np.load(path)
+
+    return (
+        data["time"],
+        data["position"],
+        data["quaternion"],
+    )
+
+
+# ---------------- Point Cloud Generation ----------------
+
+def generate_pointcloud(args):
+    """
+    Generate an uncolored world-coordinate point cloud.
+
+    Performs:
+        1. GLIM trajectory loading.
+        2. GNSS interpolation and factor graph optimization.
+        3. LiDAR MCAP reading.
+        4. LiDAR point filtering.
+        5. Pose interpolation.
+        6. Sensor-to-world transformation.
+        7. PLY and optimized trajectory saving.
+
+    Does NOT perform any colorization operations.
+    """
+
+    print("\n========================================")
+    print("       POINT CLOUD GENERATION")
+    print("========================================\n")
+
+    # --------------------------------------------------
+    # 1. Load trajectory
+    # --------------------------------------------------
+
+    print("Loading GLIM trajectory...")
+
+    tlio, poslio, qlio = read_glim_trajectory(args.glim)
+
+    # --------------------------------------------------
+    # 2. GNSS / Factor graph optimization
+    # --------------------------------------------------
+
+    gnss_used = np.zeros(len(tlio), dtype=bool)
+
+    enugpsi = np.full((len(tlio), 3), np.nan)
+    stati = np.full(len(tlio), np.nan)
+
+    try:
+        print("Loading GNSS solution...")
+
+        tgps, enugps, stat_gps = read_gnss_solution(
+            args.gnss, ORGLLH
+        )
+
+        enugpsi, stati = interpolate_gnss(
+            tgps, enugps, stat_gps, tlio
+        )
+
+        # Identify trajectory points that actually receive
+        # a GNSS factor in the factor graph.
+
+        gnss_used = (
+            (stati <= STAT_TH)
+            & np.all(np.isfinite(enugpsi), axis=1)
+        )
+
+        poslio_trans, qlio_trans = apply_initial_yaw(
+            poslio,
+            qlio,
+            INITIAL_YAW_DEG,
+            enugpsi[0],
+        )
+
+        print("Building factor graph...")
 
         graph, initials, loop_pairs = build_factor_graph(
-            qlio_trans, enugpsi, stati, qlio, poslio
+            qlio_trans,
+            enugpsi,
+            stati,
+            qlio,
+            poslio,
         )
+
         results = optimize(graph, initials)
-        # rpy_est goes unused, not sure why we store it.
-        x_est, rpy_est, q_est = extract_estimates(results, len(tlio))
-    except:
-        print("GNSS unavailable.")
+
+        x_est, rpy_est, q_est = extract_estimates(
+            results, len(tlio)
+        )
+
+        # Convert trajectory timestamps back to UTC
+        # for synchronization with LiDAR timestamps.
         tlio = tlio - LEAP_SEC
+
+        print(f"Loop constraints: {len(loop_pairs)}")
+
+    except Exception as e:
+
+        print(f"GNSS/factor graph unavailable: {e}")
+        print("Using raw GLIM trajectory instead.")
+    
+        tlio = tlio - LEAP_SEC
+
         x_est = poslio
         q_est = qlio.as_quat()
     
-    print("Reading rosbag...")
+        # No GNSS factors were successfully applied.
+        gnss_used = np.zeros(len(tlio), dtype=bool)
+
+        enugpsi = np.full((len(tlio), 3), np.nan)
+        stati = np.full(len(tlio), np.nan)
+
+    # --------------------------------------------------
+    # 3. Read LiDAR MCAP
+    # --------------------------------------------------
+
+    print("\nReading rosbag...")
+
     t0 = time.perf_counter()
-    pc = read_pointcloud(args.bag, skip=SKIP)
-    print(f"  total points: {len(pc):,}  ({time.perf_counter()-t0:.2f}s)")
 
-    print("Selecting points...")
-    # I have no idea why we have two distinct time filters.
-    # This is a temporary fix to make it non-GNSS compatable.
-    xyz, intensity, tunix = filter_points(
-        pc, tlio[0], tlio[-1], tlio[0], tlio[-1]
+    pc = read_pointcloud(
+        args.bag,
+        skip=SKIP,
     )
-    print(f"  after filter: {len(xyz):,} / {len(pc):,}")
 
-    print("Pose interpolation...")
-    pos_interp, quat_interp = interpolate_pose(tunix, tlio, x_est, q_est)
+    print(
+        f"  total points: {len(pc):,} "
+        f"({time.perf_counter() - t0:.2f}s)"
+    )
 
-    print("Transformation...")
-    xyz_world, finite = transform_to_world(xyz, pos_interp, quat_interp)
+    # --------------------------------------------------
+    # 4. Filter LiDAR points
+    # --------------------------------------------------
+
+    print("\nSelecting points...")
+
+    xyz, intensity, tunix = filter_points(
+        pc,
+        tlio[0],
+        tlio[-1],
+        tlio[0],
+        tlio[-1],
+    )
+
+    print(
+        f"  after filter: {len(xyz):,} / {len(pc):,}"
+    )
+
+    # --------------------------------------------------
+    # 5. Interpolate trajectory
+    # --------------------------------------------------
+
+    print("\nPose interpolation...")
+
+    pos_interp, quat_interp = interpolate_pose(
+        tunix,
+        tlio,
+        x_est,
+        q_est,
+    )
+
+    # --------------------------------------------------
+    # 6. Transform LiDAR points to world coordinates
+    # --------------------------------------------------
+
+    print("\nTransforming points to world coordinates...")
+
+    xyz_world, finite = transform_to_world(
+        xyz,
+        pos_interp,
+        quat_interp,
+    )
+
     intensity = intensity[finite]
 
-    print("Colorization...")
-    n = xyz_world.shape[0]
+    # --------------------------------------------------
+    # 7. Save uncolored point cloud
+    # --------------------------------------------------
 
-    vertex_stack = np.stack([
-        xyz_world[:, 0],
-        xyz_world[:, 1],
-        xyz_world[:, 2],
-        np.zeros(n),
-        np.zeros(n),
-        np.zeros(n)
-    ], axis=-1)
+    print("\nWriting uncolored point cloud...")
+
+    args.out.parent.mkdir(
+        parents=True,
+        exist_ok=True,
+    )
+
+    write_ply(
+        args.out,
+        xyz_world,
+        intensity,
+    )
+
+    print(
+        f"Saved {len(xyz_world):,} points to {args.out}"
+    )
+
+    # --------------------------------------------------
+    # 8. Save optimized trajectory for later colorization
+    # --------------------------------------------------
+
+    trajectory_path = args.trajectory
+
+    if trajectory_path is None:
+        trajectory_path = args.out.with_suffix(".trajectory.npz")
+
+    save_trajectory(
+        trajectory_path,
+        tlio,
+        x_est,
+        q_est,
+    )
+
+    # --------------------------------------------------
+    # 9. Save GNSS-enhanced trajectory as CSV
+    # --------------------------------------------------
+
+    csv_path = args.out.with_suffix(".csv")
+
+    save_gnss_enhanced_trajectory(
+        csv_path,
+        tlio,
+        x_est,
+        q_est,
+        enugpsi,
+        stati,
+        gnss_used,
+    )
+
+
+# ---------------- Point Cloud Colorization ----------------
+
+def colorize_pointcloud(args):
+    """
+    Load an existing world-coordinate point cloud and colorize it.
+
+    Does NOT perform:
+        - MCAP reading
+        - GNSS processing
+        - Factor graph construction
+        - Factor graph optimization
+        - LiDAR point filtering
+        - LiDAR point transformation
+
+    Performs:
+        1. Existing PLY loading.
+        2. Optimized trajectory loading.
+        3. LiDAR geometric edge mask extraction.
+        4. IR/RGB image loading.
+        5. Camera pose interpolation.
+        6. Camera rotation refinement.
+        7. Pixel color assignment.
+        8. Colored PLY saving.
+    """
+
+    print("\n========================================")
+    print("          POINT CLOUD COLORIZATION")
+    print("========================================\n")
+
+    # --------------------------------------------------
+    # 1. Load existing point cloud
+    # --------------------------------------------------
+
+    if args.input is None:
+        raise ValueError(
+            "Colorization requires an input PLY. "
+            "Specify it using --input."
+        )
+
+    print(f"Loading point cloud: {args.input}")
+
+    xyz_world, intensity = read_ply(args.input)
+
+    print(f"  loaded {len(xyz_world):,} points")
+
+    # --------------------------------------------------
+    # 2. Load previously optimized trajectory
+    # --------------------------------------------------
+
+    trajectory_path = args.trajectory
+
+    if trajectory_path is None:
+        trajectory_path = args.input.with_suffix(
+            ".trajectory.npz"
+        )
+
+    print(f"\nLoading trajectory: {trajectory_path}")
+
+    tlio, x_est, q_est = load_trajectory(
+        trajectory_path
+    )
+
+    # --------------------------------------------------
+    # 3. Initialize vertex array
+    # --------------------------------------------------
+
+    n = len(xyz_world)
+
+    vertex_stack = np.column_stack([
+        xyz_world,
+        np.zeros((n, 3), dtype=np.float32),
+    ])
+
+    # --------------------------------------------------
+    # 4. Extract LiDAR geometric edge mask
+    # --------------------------------------------------
+
+    print("\nGenerating LiDAR geometric edge mask...")
 
     lidar_edge_mask, lidar_edge_scores, lidar_normals = (
         extract_lidar_edge_mask(
             vertex_stack,
-
             k_neighbors=20,
-
             edge_percentile=90,
-
             min_edge_score=0.05,
-
             normal_weight=0.65,
             curvature_weight=0.35,
         )
     )
 
+    # --------------------------------------------------
+    # 5. Find image files
+    # --------------------------------------------------
 
-    #times = tunix
-    #pos = pos_interp
-    #quat = quat_interp
+    print("\nFinding images...")
 
     image_files = sorted([
-        filename for filename in os.listdir(args.img)
-        if filename.lower().endswith("_ir.tiff")
+        filename
+        for filename in os.listdir(args.img)
+        if filename.lower().endswith(
+            "_ir_normalized.tiff"
+        )
     ])
 
-    for filename in image_files[::args.skip]:
-        filepath = os.path.join(args.img, filename)
+    if not image_files:
+        raise FileNotFoundError(
+            f"No *_IR_normalized.tiff images found in {args.img}"
+        )
+
+    image_files = image_files[::args.skip]
+
+    print(f"  images to process: {len(image_files)}")
+
+    # --------------------------------------------------
+    # 6. Process images
+    # --------------------------------------------------
+
+    for filename in image_files:
+
+        filepath = os.path.join(
+            args.img,
+            filename,
+        )
+
         print(f"\nProcessing file: {filename}")
 
+        # --------------------------------------------------
+        # Load and normalize IR image
+        # --------------------------------------------------
 
-        # Load grayscale IR image
         image = Image.open(filepath).convert("L")
-        gray = np.array(image, dtype=np.float32)
 
-        # Normalize intensity to [0, 1]
-        gray = (gray - gray.min()) / (gray.max() - gray.min() + 1e-8)
+        gray = np.array(
+            image,
+            dtype=np.float32,
+        )
 
-        # Define thermal color stops: blue -> cyan -> green -> yellow -> red
+        gray = (
+            (gray - gray.min())
+            / (gray.max() - gray.min() + 1e-8)
+        )
+
+        # --------------------------------------------------
+        # Convert grayscale thermal image to RGB
+        # --------------------------------------------------
+
         colors = np.array([
-            [0,   0,   255],  # Blue: cold
-            [0,   255, 255],  # Cyan
-            [0,   255,   0],  # Green
-            [255, 255,   0],  # Yellow
-            [255, 0,     0],  # Red: hot
+            [0,   0,   255],
+            [0,   255, 255],
+            [0,   255,   0],
+            [255, 255,   0],
+            [255, 0,     0],
         ], dtype=np.float32)
 
-        # Interpolate RGB values for every pixel
         x = gray * (len(colors) - 1)
-        idx = np.minimum(x.astype(np.int32), len(colors) - 2)
+
+        idx = np.minimum(
+            x.astype(np.int32),
+            len(colors) - 2,
+        )
+
         frac = (x - idx)[..., np.newaxis]
 
         pixels = (
-            colors[idx] * (1 - frac) + colors[idx + 1] * frac
+            colors[idx] * (1 - frac)
+            + colors[idx + 1] * frac
         ).astype(np.uint8)
 
-        # Extract the shared timestamp
-        timestamp = filename.split("_IR")[0]
+        # --------------------------------------------------
+        # Load corresponding RGB image
+        # --------------------------------------------------
 
-        # Find the corresponding RGB image
-        rgb_filepath = os.path.join(args.img, f"{timestamp}_8b.JPG")
-            
+        timestamp_name = filename.split("_IR")[0]
 
-        print(f"Corresponding RGB file: {os.path.basename(rgb_filepath)}")
+        rgb_filepath = os.path.join(
+            args.img,
+            f"{timestamp_name}_8b.JPG",
+        )
 
-        # Load RGB image
+        print(
+            f"Corresponding RGB file: "
+            f"{os.path.basename(rgb_filepath)}"
+        )
+
+        if not os.path.exists(rgb_filepath):
+            print("RGB image not found. Skipping.")
+            continue
+
         RGB_image = np.array(
             Image.open(rgb_filepath).convert("RGB")
         )
-            
 
-        # NOTE: Generate timestamp from filename and convert to unix time
+        # --------------------------------------------------
+        # Determine image timestamp
+        # --------------------------------------------------
+
         timestamp = filename_to_unix(filename)
 
-        if (timestamp < tunix[0]) or (timestamp > tunix[-1]):
-            print("image is outside of the timestamp range.")
+        # Image filename timestamps are UTC.
+        # GLIM trajectory timestamps use UTC + LEAP_SEC.
+        timestamp_gpst = timestamp #+ LEAP_SEC
+
+        if (
+            timestamp_gpst < tlio[0]
+            or timestamp_gpst > tlio[-1]
+        ):
+            print("Image is outside the trajectory time range.")
             continue
 
-        position_index = indexfromtime(tunix, timestamp)
+        # --------------------------------------------------
+        # Interpolate camera position and orientation
+        # --------------------------------------------------
 
-        pageposition = pos_interp[position_index]
+        pageposition, quat_interp = interpolate_pose(
+            np.array([timestamp_gpst]),
+            tlio,
+            x_est,
+            q_est,
+        )
 
-        q_lidar = quat_interp[position_index]
-        rot_world = Rotation.from_quat(q_lidar.as_quat())
-        rot_image = np.matmul(rot_world.as_matrix(),ROT_CAM.as_matrix())
+        pageposition = pageposition[0]
+        q_lidar = quat_interp[0]
 
-        # DEBUG/possible error theory
-        # I think at some point the images are being flipped? I have no idea why.
-        # This code flips the images over, remove if it turns out to be wrong.
+        rot_world = Rotation.from_quat(
+            q_lidar.as_quat()
+        )
 
-        RGB_image=np.rot90(RGB_image, k=2)
-        pixels=np.rot90(pixels, k=2)
+        rot_image = (
+            rot_world.as_matrix()
+            @ ROT_CAM.as_matrix()
+        )
+
+        # --------------------------------------------------
+        # Preserve original image orientation correction
+        # --------------------------------------------------
+
+        RGB_image = np.rot90(
+            RGB_image,
+            k=2,
+        )
+
+        pixels = np.rot90(
+            pixels,
+            k=2,
+        )
+
+        # --------------------------------------------------
+        # Refine camera rotation
+        # --------------------------------------------------
+
         try:
+
             R_refined, delta_rotvec, result = (
                 refine_lidar_camera_rotation(
                     RGB_image=RGB_image,
@@ -2122,9 +2560,11 @@ def main(args):
                     pos=pageposition,
                     K_RGB=K_RGB,
                     lidar_edge_mask=lidar_edge_mask,
+
                     max_rotation_deg=ROTATION_MAX_DEG,
                     max_iterations=150,
                     sample_size=ROTATION_SAMPLE_SIZE,
+
                     max_range=ROTATION_MAX_RANGE,
                     min_range=ROTATION_MIN_RANGE,
 
@@ -2140,104 +2580,226 @@ def main(args):
                     regularization=ROTATION_REGULARIZATION,
                 )
             )
-        except:
-            print("Angle correction failed!")
+
+        except Exception as e:
+
+            print(f"Angle correction failed: {e}")
             continue
 
         print(
             "Estimated rotation correction (degrees):",
-            np.round(np.rad2deg(delta_rotvec), 4)
+            np.round(
+                np.rad2deg(delta_rotvec),
+                4,
+            ),
         )
 
         print(
             "Final alignment objective:",
-            result.fun
+            result.fun,
         )
 
+        # --------------------------------------------------
+        # Apply thermal pixel colors to point cloud
+        # --------------------------------------------------
 
-        vertex_stack = apply_pixel_colors_to_vertices_vectorized(
-            pixels,
-            R_refined, pageposition,
-            K,
-            vertex_stack, 0.05
-        )
-
-
-        # DEBUG: Display images
-        # Display images side by side
-        if False:
-            # Visualize initial projection
-            initial_projection = visualize_lidar_projection(
-                RGB_image,
-                vertex_stack,
-                rot_image,
-                pageposition,
-                K_RGB
-            )
-
-            # Visualize refined projection
-            refined_projection = visualize_lidar_projection(
-                RGB_image,
-                vertex_stack,
+        vertex_stack = (
+            apply_pixel_colors_to_vertices_vectorized(
+                pixels,
                 R_refined,
                 pageposition,
-                K_RGB
+                K,
+                vertex_stack,
+                0.05,
             )
-            comparison = np.hstack([
-                initial_projection,
-                refined_projection
-            ])
+        )
 
-            cv2.imshow(
-                "LiDAR Alignment: Initial (Left) | Refined (Right)",
-                cv2.cvtColor(comparison, cv2.COLOR_RGB2BGR)
-            )
+    # --------------------------------------------------
+    # 7. Save colored point cloud
+    # --------------------------------------------------
 
-            print("Press any key to continue...")
+    print("\nWriting colored point cloud...")
 
-            cv2.waitKey(0)
-            cv2.destroyAllWindows()
+    args.out.parent.mkdir(
+        parents=True,
+        exist_ok=True,
+    )
 
-    print("Writing pointcloud...")
-    save_ply_rgb(vertex_stack, intensity, args.out)
-    print(f"Wrote {args.out}  ({len(xyz_world):,} points)")
+    save_ply_rgb(
+        vertex_stack,
+        intensity,
+        args.out,
+    )
 
+    print(
+        f"\nColorization complete."
+        f"\nSaved {len(vertex_stack):,} points to {args.out}"
+    )
+
+
+# ---------------- Main Orchestration ----------------
+
+def main(args):
+
+    if args.mode == "generate":
+
+        generate_pointcloud(args)
+
+    elif args.mode == "colorize":
+
+        colorize_pointcloud(args)
+
+    else:
+
+        raise ValueError(
+            f"Unknown operating mode: {args.mode}"
+        )
+
+
+# ---------------- Argument Parsing ----------------
 
 def parse_args():
+
     default_out = (
-        "pointcloud_merge.ply" if SKIP == 1 else f"pointcloud_skip{SKIP}.ply"
+        "pointcloud_merge.ply"
+        if SKIP == 1
+        else f"pointcloud_skip{SKIP}.ply"
     )
+
     p = argparse.ArgumentParser(
-        description="Fuse GLIM LiDAR odometry with GNSS via a GTSAM pose graph."
+        description=(
+            "LiDAR point cloud generation and "
+            "independent image-based colorization."
+        )
     )
+
+    # --------------------------------------------------
+    # Operating mode
+    # --------------------------------------------------
+
     p.add_argument(
-        "--glim", type=Path, default=BASEPATH / "traj_lidar.txt",
-        help="GLIM trajectory input (default: data/traj_lidar.txt)",
+        "--mode",
+        type=str,
+        choices=["generate", "colorize"],
+        default="generate",
+        help=(
+            "generate: create an uncolored point cloud; "
+            "colorize: load an existing point cloud and colorize it."
+        ),
     )
+
+    # --------------------------------------------------
+    # Trajectory / GNSS inputs
+    # --------------------------------------------------
+
     p.add_argument(
-        "--gnss", type=Path, default=BASEPATH / "asterx.pos",
-        help="RTKLib .pos GNSS solution input (default: data/asterx.pos)",
+        "--glim",
+        type=Path,
+        default=BASEPATH / "traj_lidar.txt",
+        help="GLIM trajectory input.",
     )
+
     p.add_argument(
-        "--bag", type=Path, default=BASEPATH / "lidar_0.mcap",
-        help="LiDAR rosbag (mcap) input (default: data/lidar/lidar_0.mcap)",
+        "--gnss",
+        type=Path,
+        default=BASEPATH / "asterx.pos",
+        help="RTKLib GNSS solution input.",
     )
+
+    # --------------------------------------------------
+    # MCAP input
+    # --------------------------------------------------
+
     p.add_argument(
-        "--img", type=Path, default=BASEPATH / "img",
-        help="Image directory input (default: data/img/(images go here)",
+        "--bag",
+        type=Path,
+        default=BASEPATH / "lidar_0.mcap",
+        help="LiDAR MCAP input. Only required for generation.",
     )
+
+    # --------------------------------------------------
+    # Existing point cloud input
+    # --------------------------------------------------
+
     p.add_argument(
-        "--out", type=Path, default=BASEPATH / default_out,
-        help=f"output PLY (default: data/{default_out})",
+        "--input",
+        type=Path,
+        default=None,
+        help=(
+            "Existing PLY point cloud. "
+            "Required for colorization."
+        ),
     )
+
+    # --------------------------------------------------
+    # Trajectory sidecar
+    # --------------------------------------------------
+
+    p.add_argument(
+        "--trajectory",
+        type=Path,
+        default=None,
+        help=(
+            "Saved optimized trajectory NPZ. "
+            "Defaults to the input/output PLY filename "
+            "with a .trajectory.npz extension."
+        ),
+    )
+
+    # --------------------------------------------------
+    # Image directory
+    # --------------------------------------------------
+
+    p.add_argument(
+        "--img",
+        type=Path,
+        default=BASEPATH / "img",
+        help="Directory containing IR and RGB images.",
+    )
+
+    # --------------------------------------------------
+    # Output
+    # --------------------------------------------------
+
+    p.add_argument(
+        "--out",
+        type=Path,
+        default=None,
+        help="Output PLY filename.",
+    )
+
+    # --------------------------------------------------
+    # Image processing skip
+    # --------------------------------------------------
+
     p.add_argument(
         "--skip",
         type=int,
         default=1,
-        help="Process every Nth image (default: 1)"
+        help="Process every Nth image during colorization.",
     )
-    return p.parse_args()
+
+    args = p.parse_args()
+
+    if args.out is None:
+
+        if args.mode == "generate":
+            args.out = BASEPATH / default_out
+
+        else:
+            if args.input is None:
+                p.error("--input is required for colorization.")
+
+            args.out = args.input.with_name(
+                args.input.stem + "_colored.ply"
+            )
+
+    if args.skip < 1:
+        p.error("--skip must be at least 1.")
+
+    return args
 
 
 if __name__ == "__main__":
+
     main(parse_args())
