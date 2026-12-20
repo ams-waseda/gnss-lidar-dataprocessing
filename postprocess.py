@@ -2302,6 +2302,45 @@ def generate_pointcloud(args):
 
 # ---------------- Point Cloud Colorization ----------------
 
+def calculate_global_temperature_range(image_dir, image_files):
+    """
+    Calculate the global minimum and maximum pixel values
+    across all normalized IR images.
+
+    Returns:
+        TEMP_MIN, TEMP_MAX
+    """
+
+    global_min = np.inf
+    global_max = -np.inf
+
+    print("\nCalculating global temperature range...")
+
+    for filename in image_files:
+
+        filepath = image_dir / filename
+
+        image = Image.open(filepath).convert("L")
+
+        gray = np.asarray(image, dtype=np.float32)
+
+        image_min = np.min(gray)
+        image_max = np.max(gray)
+
+        global_min = min(global_min, image_min)
+        global_max = max(global_max, image_max)
+
+    print(f"Global image minimum: {global_min}")
+    print(f"Global image maximum: {global_max}")
+
+    # Convert from 8-bit grayscale to normalized [0, 1]
+    TEMP_MIN = global_min / 255.0
+    TEMP_MAX = global_max / 255.0
+
+    print(f"Temperature normalization range: {TEMP_MIN:.6f} - {TEMP_MAX:.6f}")
+
+    return TEMP_MIN, TEMP_MAX
+
 def colorize_pointcloud(args):
     """
     Load an existing world-coordinate point cloud and colorize it.
@@ -2413,6 +2452,12 @@ def colorize_pointcloud(args):
 
     print(f"  images to process: {len(image_files)}")
 
+    # Calculate global temperature range across the entire image set
+    TEMP_MIN, TEMP_MAX = calculate_global_temperature_range(
+        args.img,
+        image_files,
+    )
+
     # --------------------------------------------------
     # 6. Process images
     # --------------------------------------------------
@@ -2437,24 +2482,49 @@ def colorize_pointcloud(args):
             dtype=np.float32,
         )
 
-        gray = (
-            (gray - gray.min())
-            / (gray.max() - gray.min() + 1e-8)
+        # --------------------------------------------------
+        # Normalize using a fixed temperature range
+        # --------------------------------------------------
+
+        # The input IR images are already batch-normalized.
+        # Therefore, we assume their grayscale values have
+        # a consistent relationship with temperature.
+
+        gray = gray / 255.0
+
+        # Convert normalized grayscale into temperature.
+        temperature = (
+            TEMP_MIN
+            + gray * (TEMP_MAX - TEMP_MIN)
         )
 
         # --------------------------------------------------
-        # Convert grayscale thermal image to RGB
+        # Convert temperature into consistent RGB colors
         # --------------------------------------------------
 
         colors = np.array([
-            [0,   0,   255],
-            [0,   255, 255],
-            [0,   255,   0],
-            [255, 255,   0],
-            [255, 0,     0],
+            [0,   0,   255],   # Blue
+            [0,   255, 255],   # Cyan
+            [0,   255,   0],   # Green
+            [255, 255, 0],     # Yellow
+            [255, 0,   0],     # Red
         ], dtype=np.float32)
 
-        x = gray * (len(colors) - 1)
+        # Normalize temperature to [0, 1]
+        temperature_normalized = (
+            (temperature - TEMP_MIN)
+            / (TEMP_MAX - TEMP_MIN)
+        )
+
+        # Clamp temperatures outside the selected range
+        temperature_normalized = np.clip(
+            temperature_normalized,
+            0.0,
+            1.0,
+        )
+
+        # Map to the color gradient
+        x = temperature_normalized * (len(colors) - 1)
 
         idx = np.minimum(
             x.astype(np.int32),
